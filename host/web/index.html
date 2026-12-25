@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>rf-siem live view</title>
+<style>
+:root{--bg:#0d1216;--panel:#141b21;--line:#26313a;--ink:#e6edf1;--dim:#93a3ae;--alert:#ff5a4d;--motion:#ffb454;--score:#7cc7ff}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,"Segoe UI",sans-serif}
+main{max-width:1040px;margin:0 auto;padding:20px 16px 32px}
+header{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;justify-content:space-between}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:0}
+.src{color:#0d1216;background:var(--motion);font-weight:600;font-size:13px;padding:2px 8px;border-radius:4px}
+section{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:14px;margin-top:14px}
+.head{display:flex;flex-wrap:wrap;gap:4px 16px;justify-content:space-between;align-items:baseline;margin-bottom:10px}
+.src.live{background:#8fd694}.src.off{background:var(--alert)}
+section[hidden]{display:none}
+.state{font-weight:600}.state.bad{color:var(--alert)}.state.warn{color:var(--motion)}
+canvas{display:block;width:100%}#fall{height:380px}#move{height:170px}
+.key{display:flex;flex-wrap:wrap;gap:6px 18px;color:var(--dim);font-size:13px;margin-top:10px;align-items:center}
+.ramp{display:inline-block;width:110px;height:10px;border-radius:2px;vertical-align:middle;margin:0 6px;background:linear-gradient(90deg,#10212b,#17566b,#2f9c95,#a9dc8b,#fbf7c0)}
+.sw{display:inline-block;width:14px;height:10px;margin-right:6px;vertical-align:middle}
+</style></head><body><main>
+<header><h1>rf-siem live view</h1><span class="src" id="src">CONNECTING</span></header>
+<section id="fallPanel"><div class="head"><h2>2.4 GHz channel waterfall</h2><span class="state" id="air" role="status">Listening</span></div>
+<canvas id="fall" role="img" aria-label="Frames heard per Wi-Fi channel over time, newest at the top"></canvas>
+<div class="key"><span>quiet<span class="ramp"></span>busy (frames per visit, log scale)</span>
+<span><span class="sw" style="background:var(--alert)"></span>deauth burst (10+ frames)</span></div></section>
+<section id="movePanel" hidden><div class="head"><h2>Motion through Wi-Fi</h2><span class="state" id="room" role="status">Idle</span></div>
+<canvas id="move" role="img" aria-label="Movement score over time against the detection threshold"></canvas>
+<div class="key"><span><span class="sw" style="background:var(--score)"></span>movement score</span>
+<span><span class="sw" style="background:var(--dim);height:2px"></span>threshold</span>
+<span><span class="sw" style="background:#5a4524"></span>motion</span>
+<span><span class="sw" style="background:#6b2722"></span>motion while nobody is home</span></div></section>
+</main><script>
+"use strict";
+const CHANNELS=13, ROWS=70, SAMPLES=240, DEAUTH_BURST=10;
+const rows=[], samples=[];               // newest first / newest last
+const $=id=>document.getElementById(id);
+const RAMP=[[16,33,43],[23,86,107],[47,156,149],[169,220,139],[251,247,192]];
+function heat(frames){const t=Math.min(1,Math.log10(1+frames)/2.8)*(RAMP.length-1),i=Math.min(RAMP.length-2,Math.floor(t)),f=t-i;
+  return `rgb(${RAMP[i].map((c,k)=>Math.round(c+(RAMP[i+1][k]-c)*f)).join()})`}
+function surface(cv){const r=devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;
+  if(cv.width!==Math.round(w*r)||cv.height!==Math.round(h*r)){cv.width=Math.round(w*r);cv.height=Math.round(h*r)}
+  const g=cv.getContext("2d");g.setTransform(r,0,0,r,0,0);g.clearRect(0,0,w,h);g.font="12px system-ui,sans-serif";return[g,w,h]}
+function drawFall(){const[g,w,h]=surface($("fall")),L=44,T=20,cw=(w-L)/CHANNELS,rh=(h-T)/ROWS;
+  g.fillStyle="#93a3ae";g.textAlign="center";for(let c=0;c<CHANNELS;c++)g.fillText(c+1,L+cw*(c+.5),13);
+  g.textAlign="right";g.fillText("now",L-8,T+10);g.fillText("-1 min",L-6,T+rh*23+4);g.fillText("-2 min",L-6,T+rh*46+4);
+  rows.forEach((row,y)=>row.forEach((c,x)=>{if(!c)return;g.fillStyle=c.deauth>=DEAUTH_BURST?"#ff5a4d":heat(c.frames);
+    g.fillRect(L+x*cw+1,T+y*rh,cw-2,Math.ceil(rh))}))}
+function drawMove(){const[g,w,h]=surface($("move")),L=44,step=(w-L)/(SAMPLES-1),Y=v=>h-6-Math.min(1,v/4)*(h-16);
+  samples.forEach((s,i)=>{if(s.state!=="motion")return;g.fillStyle=s.home==="away"?"#6b2722":"#5a4524";g.fillRect(L+i*step,0,step+1,h)});
+  if(!samples.length)return;const th=samples[samples.length-1].threshold;
+  g.strokeStyle="#93a3ae";g.setLineDash([5,5]);g.beginPath();g.moveTo(L,Y(th));g.lineTo(w,Y(th));g.stroke();g.setLineDash([]);
+  g.fillStyle="#93a3ae";g.textAlign="right";g.fillText("limit",L-8,Y(th)+4);
+  g.strokeStyle="#7cc7ff";g.lineWidth=2;g.beginPath();samples.forEach((s,i)=>g[i?"lineTo":"moveTo"](L+i*step,Y(s.score)));g.stroke();g.lineWidth=1}
+// ---- single entry point: every sensor event arrives here, live or replayed
+function onEvent(e){
+  if(e.event==="channel"){if(!rows.length||rows[0].sweep!==e.sweep){const r=new Array(CHANNELS).fill(null);r.sweep=e.sweep;rows.unshift(r);rows.length=Math.min(rows.length,ROWS)}
+    rows[0][e.ch-1]=e;
+    const hit=rows.slice(0,4).flat().find(c=>c&&c.deauth>=DEAUTH_BURST);
+    $("air").textContent=hit?`Deauth burst on channel ${hit.ch}: ${hit.deauth} frames`:"No attack seen";$("air").className="state"+(hit?" bad":"")}
+  if(e.event==="motion_sample"){samples.push(e);if(samples.length>SAMPLES)samples.shift();
+    const m=e.state==="motion",away=e.home==="away";
+    $("room").textContent={motion:"Motion",idle:"Idle",unavailable:"Not ready"}[e.state]+{away:", nobody home",home:", someone home",unknown:""}[e.home];$("room").className="state"+(m?(away?" bad":" warn"):"")}}
+// ---- live data from host/bridge.py
+function onStatus(s){
+  const src=$("src");src.className="src"+(s.online?(s.source==="live"?" live":""):" off");
+  src.textContent=s.source==="recorded"?"RECORDED DATA":s.online?"LIVE":"SENSOR OFFLINE";
+  $("fallPanel").hidden=s.mode==="motion";$("movePanel").hidden=s.mode!=="motion";
+  if(!s.online)for(const id of["air","room"]){$(id).textContent=s.source==="live"?"Sensor offline":"Waiting for the recording";$(id).className="state bad"}
+  repaint()}
+let queued=false;
+function repaint(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;
+  if(!$("fallPanel").hidden)drawFall();if(!$("movePanel").hidden)drawMove()})}
+const stream=new EventSource("/events");
+stream.onopen=()=>{rows.length=0;samples.length=0};    // the bridge sends its recent history again
+stream.onmessage=m=>{onEvent(JSON.parse(m.data));repaint()};
+stream.addEventListener("status",m=>onStatus(JSON.parse(m.data)));
+stream.onerror=()=>{$("src").textContent="BRIDGE NOT RUNNING";$("src").className="src off";
+  for(const id of["air","room"]){$(id).textContent="No data";$(id).className="state bad"}};
+addEventListener("resize",repaint);
+</script></body></html>
