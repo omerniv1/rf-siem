@@ -1,0 +1,101 @@
+<!--
+  rf-siem rules for Wazuh 4.14. IDs 100500-100599.
+  Install with scripts/install-wazuh.ps1, which fills in @HOME_SSID@ and @HOME_BSSIDS@
+  from host/config.json. Do not copy this file into Wazuh by hand.
+
+  Alerts below level 3 are not stored by a default Wazuh, so level 0 here means "seen, no alert".
+-->
+<group name="rf_siem,">
+
+  <rule id="100500" level="0">
+    <decoded_as>json</decoded_as>
+    <field name="sensor">^esp32c3-rf$</field>
+    <description>rf-siem: sensor event</description>
+  </rule>
+
+  <!-- The board sends this every minute. One alert per hour is enough to show it is alive. -->
+  <rule id="100501" level="3" ignore="3600">
+    <if_sid>100500</if_sid>
+    <field name="event">^heartbeat$</field>
+    <description>rf-siem: sensor alive in $(mode) mode, up $(uptime_s) s, dropped $(dropped)</description>
+  </rule>
+
+  <!-- ============================================ fake access points -->
+  <!-- Thousands of ordinary beacons arrive per day, so on their own they raise nothing. -->
+  <rule id="100510" level="0">
+    <if_sid>100500</if_sid>
+    <field name="event">^beacon$</field>
+    <description>rf-siem: network $(ssid) seen from $(bssid)</description>
+  </rule>
+
+  <rule id="100511" level="12">
+    <if_sid>100510</if_sid>
+    <field name="ssid" type="pcre2">^@HOME_SSID@$</field>
+    <field name="enc">^false$</field>
+    <description>rf-siem: possible evil twin, home network $(ssid) sent WITHOUT encryption by $(bssid) on channel $(ch)</description>
+    <mitre>
+      <id>T1557</id>
+    </mitre>
+  </rule>
+
+  <rule id="100512" level="12">
+    <if_sid>100510</if_sid>
+    <field name="ssid" type="pcre2">^@HOME_SSID@$</field>
+    <field name="enc">^true$</field>
+    <field name="bssid" type="pcre2" negate="yes">^(?:@HOME_BSSIDS@)$</field>
+    <description>rf-siem: possible evil twin, home network $(ssid) sent by unknown access point $(bssid) on channel $(ch)</description>
+    <mitre>
+      <id>T1557</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================ deauth / disassoc -->
+  <!-- The board groups frames per access point per 200 ms channel visit. -->
+  <rule id="100520" level="3">
+    <if_sid>100500</if_sid>
+    <field name="event">^deauth$|^disassoc$</field>
+    <description>rf-siem: $(event), $(count) frame(s) on channel $(ch) for access point $(bssid)</description>
+  </rule>
+
+  <!-- 10 or more frames in one visit. Normal devices send one or two. -->
+  <rule id="100521" level="8">
+    <if_sid>100520</if_sid>
+    <field name="count" type="pcre2">^[1-9][0-9]+$</field>
+    <description>rf-siem: $(event) burst, $(count) frames in $(window_ms) ms on channel $(ch) against $(bssid)</description>
+    <mitre>
+      <id>T1498</id>
+    </mitre>
+  </rule>
+
+  <!-- The board returns to each channel about every 2.7 s. -->
+  <rule id="100522" level="12" frequency="3" timeframe="60">
+    <if_matched_sid>100521</if_matched_sid>
+    <same_field>bssid</same_field>
+    <description>rf-siem: deauthentication attack, repeated bursts against $(bssid) on channel $(ch)</description>
+    <mitre>
+      <id>T1498</id>
+    </mitre>
+  </rule>
+
+  <!-- ============================================ motion -->
+  <rule id="100540" level="0">
+    <if_sid>100500</if_sid>
+    <field name="event">^motion$</field>
+    <description>rf-siem: motion sensor is now $(state)</description>
+  </rule>
+
+  <rule id="100541" level="10">
+    <if_sid>100540</if_sid>
+    <field name="state">^motion$</field>
+    <field name="home">^away$</field>
+    <description>rf-siem: movement at home while nobody is home (score $(score))</description>
+  </rule>
+
+  <rule id="100542" level="3">
+    <if_sid>100540</if_sid>
+    <field name="state">^motion$</field>
+    <field name="home">^home$|^unknown$</field>
+    <description>rf-siem: movement at home (presence: $(home), score $(score))</description>
+  </rule>
+
+</group>

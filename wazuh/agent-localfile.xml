@@ -1,0 +1,5 @@
+  <!-- rf-siem -->
+  <localfile>
+    <location>C:\ProgramData\rf-siem\events.json</location>
+    <log_format>json</log_format>
+  </localfile>
