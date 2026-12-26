@@ -13,11 +13,20 @@
     <description>rf-siem: sensor event</description>
   </rule>
 
-  <!-- The board sends this every minute. One alert per hour is enough to show it is alive. -->
+  <!-- A board sends this every minute. One alert per hour is enough to show it is alive.
+       One rule per mode, so with two boards each of them gets its own alert. -->
   <rule id="100501" level="3" ignore="3600">
     <if_sid>100500</if_sid>
     <field name="event">^heartbeat$</field>
-    <description>rf-siem: sensor alive in $(mode) mode, up $(uptime_s) s, dropped $(dropped)</description>
+    <field name="mode">^sniffer$</field>
+    <description>rf-siem: sniffer alive (board $(board)), up $(uptime_s) s, dropped $(dropped)</description>
+  </rule>
+
+  <rule id="100502" level="3" ignore="3600">
+    <if_sid>100500</if_sid>
+    <field name="event">^heartbeat$</field>
+    <field name="mode">^motion$</field>
+    <description>rf-siem: motion sensor alive (board $(board)), up $(uptime_s) s, dropped $(dropped)</description>
   </rule>
 
   <!-- ============================================ fake access points -->
@@ -77,6 +86,28 @@
     </mitre>
   </rule>
 
+  <!-- ============================================ unknown devices on the home Wi-Fi -->
+  <!-- The bridge drops known devices and everything on other people's networks. -->
+  <rule id="100530" level="0">
+    <if_sid>100500</if_sid>
+    <field name="event">^device$</field>
+    <description>rf-siem: device $(mac) seen</description>
+  </rule>
+
+  <!-- Encrypted traffic: it has the Wi-Fi password, or someone is faking frames. -->
+  <rule id="100531" level="10">
+    <if_sid>100530</if_sid>
+    <field name="joined">^true$</field>
+    <description>rf-siem: unknown device $(mac) is using the home Wi-Fi (private address: $(private_mac), signal $(rssi) dBm)</description>
+  </rule>
+
+  <!-- Unencrypted frames only: a wrong password, or a device that is still connecting. -->
+  <rule id="100532" level="5">
+    <if_sid>100530</if_sid>
+    <field name="joined">^false$</field>
+    <description>rf-siem: unknown device $(mac) is contacting the home Wi-Fi, not shown to have joined (signal $(rssi) dBm)</description>
+  </rule>
+
   <!-- ============================================ motion -->
   <rule id="100540" level="0">
     <if_sid>100500</if_sid>
@@ -88,14 +119,14 @@
     <if_sid>100540</if_sid>
     <field name="state">^motion$</field>
     <field name="home">^away$</field>
-    <description>rf-siem: movement at home while nobody is home (score $(score))</description>
+    <description>rf-siem: movement at home while nobody is home (board $(board), score $(score))</description>
   </rule>
 
   <rule id="100542" level="3">
     <if_sid>100540</if_sid>
     <field name="state">^motion$</field>
     <field name="home">^home$|^unknown$</field>
-    <description>rf-siem: movement at home (presence: $(home), score $(score))</description>
+    <description>rf-siem: movement at home (board $(board), presence: $(home), score $(score))</description>
   </rule>
 
 </group>

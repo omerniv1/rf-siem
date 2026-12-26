@@ -46,7 +46,7 @@ function drawFall(){const[g,w,h]=surface($("fall")),L=44,T=20,cw=(w-L)/CHANNELS,
   g.textAlign="right";g.fillText("now",L-8,T+10);g.fillText("-1 min",L-6,T+rh*23+4);g.fillText("-2 min",L-6,T+rh*46+4);
   rows.forEach((row,y)=>row.forEach((c,x)=>{if(!c)return;g.fillStyle=c.deauth>=DEAUTH_BURST?"#ff5a4d":heat(c.frames);
     g.fillRect(L+x*cw+1,T+y*rh,cw-2,Math.ceil(rh))}))}
-function drawMove(){const[g,w,h]=surface($("move")),L=44,step=(w-L)/(SAMPLES-1),Y=v=>h-6-Math.min(1,v/4)*(h-16);
+function drawMove(){const[g,w,h]=surface($("move")),L=44,step=(w-L)/(SAMPLES-1),Y=v=>h-6-Math.min(1,v)*(h-16);
   samples.forEach((s,i)=>{if(s.state!=="motion")return;g.fillStyle=s.home==="away"?"#6b2722":"#5a4524";g.fillRect(L+i*step,0,step+1,h)});
   if(!samples.length)return;const th=samples[samples.length-1].threshold;
   g.strokeStyle="#93a3ae";g.setLineDash([5,5]);g.beginPath();g.moveTo(L,Y(th));g.lineTo(w,Y(th));g.stroke();g.setLineDash([]);
@@ -63,10 +63,12 @@ function onEvent(e){
     $("room").textContent={motion:"Motion",idle:"Idle",unavailable:"Not ready"}[e.state]+{away:", nobody home",home:", someone home",unknown:""}[e.home];$("room").className="state"+(m?(away?" bad":" warn"):"")}}
 // ---- live data from host/bridge.py
 function onStatus(s){
-  const src=$("src");src.className="src"+(s.online?(s.source==="live"?" live":""):" off");
-  src.textContent=s.source==="recorded"?"RECORDED DATA":s.online?"LIVE":"SENSOR OFFLINE";
-  $("fallPanel").hidden=s.mode==="motion";$("movePanel").hidden=s.mode!=="motion";
-  if(!s.online)for(const id of["air","room"]){$(id).textContent=s.source==="live"?"Sensor offline":"Waiting for the recording";$(id).className="state bad"}
+  const on=Object.values(s.sensors),online=on.length>0&&on.every(Boolean);   // one entry per kind of board
+  const src=$("src");src.className="src"+(online?(s.source==="live"?" live":""):" off");
+  src.textContent=s.source==="recorded"?"RECORDED DATA":online?"LIVE":"SENSOR OFFLINE";
+  $("movePanel").hidden=!("motion" in s.sensors);$("fallPanel").hidden=!("sniffer" in s.sensors)&&on.length>0;
+  for(const[id,mode]of[["air","sniffer"],["room","motion"]])if(!s.sensors[mode]){
+    $(id).textContent=s.source==="live"?"Sensor offline":"Waiting for the recording";$(id).className="state bad"}
   repaint()}
 let queued=false;
 function repaint(){if(queued)return;queued=true;requestAnimationFrame(()=>{queued=false;

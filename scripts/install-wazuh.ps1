@@ -3,8 +3,10 @@
 # Run: powershell -ExecutionPolicy Bypass -File scripts\install-wazuh.ps1
 #
 # -RenderOnly FILE   only write the finished rules to FILE, change nothing in Wazuh
+# -Pause             wait for Enter at the end, for setup.ps1, which runs this in its own window
 param(
-    [string]$RenderOnly = ""
+    [string]$RenderOnly = "",
+    [switch]$Pause
 )
 
 $repo       = Split-Path $PSScriptRoot -Parent
@@ -20,6 +22,7 @@ $latin1     = [Text.Encoding]::GetEncoding(28591)    # keeps every byte of ossec
 
 function Stop-Install([string]$Why) {
     Write-Host "FAILED: $Why" -ForegroundColor Red
+    if ($Pause) { Read-Host "Press Enter to close" }
     exit 1
 }
 
@@ -110,3 +113,4 @@ for ($i = 0; $i -lt 30 -and -not $found; $i++) {
 }
 if (-not $found) { Stop-Install "the agent restarted, but its log does not mention $eventFile" }
 Write-Host "INSTALLED. The agent is following $eventFile" -ForegroundColor Green
+if ($Pause) { Read-Host "Press Enter to close" }

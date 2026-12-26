@@ -27,7 +27,10 @@ function New-Beacon([string]$Ssid, [string]$Bssid, [bool]$Enc) {
     return [ordered]@{ event = "beacon"; bssid = $Bssid; ssid = $Ssid; hidden = $false; enc = $Enc; rssi = -50; ch = 6 }
 }
 function New-Motion([string]$State, [string]$Presence) {
-    return [ordered]@{ event = "motion"; state = $State; score = 1.5; threshold = 1.2; home = $Presence }
+    return [ordered]@{ event = "motion"; state = $State; score = 0.9; threshold = 0.3; home = $Presence }
+}
+function New-Device([bool]$Joined) {
+    return [ordered]@{ event = "device"; mac = $fake; bssid = $home1; joined = $Joined; rssi = -50; ch = 6; private_mac = $true }
 }
 
 # Rule "" means: no alert at all.
@@ -43,7 +46,9 @@ $cases = @(
     @{ Name = "motion, nobody home";              Rule = "100541"; Event = New-Motion "motion" "away" },
     @{ Name = "motion, someone home";             Rule = "100542"; Event = New-Motion "motion" "home" },
     @{ Name = "motion, presence unknown";         Rule = "100542"; Event = New-Motion "motion" "unknown" },
-    @{ Name = "no motion";                        Rule = "";       Event = New-Motion "idle" "away" }
+    @{ Name = "no motion";                        Rule = "";       Event = New-Motion "idle" "away" },
+    @{ Name = "unknown device joined";            Rule = "100531"; Event = New-Device $true },
+    @{ Name = "unknown device trying";            Rule = "100532"; Event = New-Device $false }
 )
 
 # Open the file again for every event. The bridge adds lines too, and a file kept open here
@@ -52,6 +57,7 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 for ($i = 0; $i -lt $cases.Count; $i++) {
     $line = [ordered]@{ sensor = "esp32c3-rf" }
     foreach ($key in $cases[$i].Event.Keys) { $line[$key] = $cases[$i].Event[$key] }
+    $line["board"] = "selftest"
     $line["sim"] = $true
     $line["sim_id"] = "$run-$i"
     $bytes = $utf8.GetBytes(($line | ConvertTo-Json -Compress) + "`n")

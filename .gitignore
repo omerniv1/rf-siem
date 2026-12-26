@@ -6,5 +6,13 @@ __pycache__/
 # Private: Wi-Fi password, home network details, flash backups, raw captures
 arduino_secrets.h
 /host/config.json
+/host/known_devices.json*
+/host/*.old.json
 *.bin
 /captures/
+
+# Terraform: the state holds passwords and private keys
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars

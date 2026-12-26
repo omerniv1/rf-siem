@@ -1,6 +1,6 @@
-"""rf-siem bridge: ESP32-C3 on USB -> Wazuh event file + live view in the browser.
+"""rf-siem bridge: ESP32-C3 boards on USB -> Wazuh event file + live view in the browser.
 
-  py host/bridge.py                     read the board, live view at http://127.0.0.1:8765
+  py host/bridge.py                     read every board, live view at http://127.0.0.1:8765
   py host/bridge.py --record FILE       the same, and save a recording
   py host/bridge.py --replay FILE       play a recording, no board needed
 
@@ -23,10 +23,14 @@ import time
 import serial
 from serial.tools import list_ports
 
+import devices
+import presence
+
 BOARD_USB_VID = 0x303A          # Espressif: the ESP32-C3's own USB
 SENSOR_ID = "esp32c3-rf"
 HTTP_HOST = "127.0.0.1"         # this PC only
 HTTP_PORT = 8765
+CONFIG = pathlib.Path(__file__).parent / "config.json"
 PAGE = pathlib.Path(__file__).parent / "web" / "index.html"
 DEFAULT_OUT = pathlib.Path(os.environ["ProgramData"]) / "rf-siem" / "events.json"
 ROTATE_BYTES = 50 * 1024 * 1024
@@ -36,13 +40,15 @@ MAX_LINE_BYTES = 4096
 NUMBER = (int, float)
 DEAUTH_FIELDS = {"bssid": (str,), "src": (str,), "dst": (str,), "reason": (int,), "count": (int,),
                  "window_ms": (int,), "rssi": (int,), "ch": (int,)}
-# What the board sends. The bridge adds "home" to the motion events.
+# What the board sends. The bridge adds "board" to every event, "home" to the motion events
+# and "private_mac" to the device events.
 BOARD_FIELDS = {
     "channel": {"sweep": (int,), "ch": (int,), "frames": (int,), "bytes": (int,), "rssi_max": (int,),
                 "deauth": (int,)},
     "deauth": DEAUTH_FIELDS,
     "disassoc": DEAUTH_FIELDS,
     "beacon": {"bssid": (str,), "ssid": (str,), "hidden": (bool,), "enc": (bool,), "rssi": (int,), "ch": (int,)},
+    "device": {"mac": (str,), "bssid": (str,), "joined": (bool,), "rssi": (int,), "ch": (int,)},
     "motion_sample": {"score": NUMBER, "threshold": NUMBER, "state": (str,)},
     "motion": {"score": NUMBER, "threshold": NUMBER, "state": (str,)},
     "heartbeat": {"mode": (str,), "uptime_s": (int,), "dropped": (int,)},
@@ -50,7 +56,7 @@ BOARD_FIELDS = {
 MOTION_EVENTS = {"motion_sample", "motion"}
 MOTION_STATES = {"motion", "idle", "unavailable"}
 MODES = {"sniffer", "motion"}
-TO_WAZUH = {"deauth", "disassoc", "beacon", "motion", "heartbeat"}
+TO_WAZUH = {"deauth", "disassoc", "beacon", "device", "motion", "heartbeat"}
 TO_VIEWER = {"channel", "deauth", "disassoc", "motion_sample", "motion", "heartbeat"}
 RECORDED = {"channel", "motion_sample", "motion", "heartbeat"}    # no MACs, no network names
 HISTORY = {"channel": 13 * 70, "motion_sample": 240}              # what the page can draw
@@ -86,6 +92,8 @@ def problem_with(event):
             return f"wrong type for {name}"
     if kind == "channel" and not 1 <= event["ch"] <= 13:
         return "channel out of range"
+    if kind == "device" and not (devices.MAC.fullmatch(event["mac"]) and devices.MAC.fullmatch(event["bssid"])):
+        return "not a MAC address"
     if kind in MOTION_EVENTS and event["state"] not in MOTION_STATES:
         return "unknown motion state"
     if kind == "heartbeat" and event["mode"] not in MODES:
@@ -138,7 +146,8 @@ class Recorder:
         self.start = time.monotonic()
 
     def write(self, event):
-        self.file.write(to_json({"t": round(time.monotonic() - self.start, 3), "data": event}) + "\n")
+        data = {name: value for name, value in event.items() if name != "board"}    # may be a room name
+        self.file.write(to_json({"t": round(time.monotonic() - self.start, 3), "data": data}) + "\n")
         self.file.flush()
 
 
@@ -158,19 +167,23 @@ class Subscription:
 
 
 class Hub:
-    """Passes events to every open page, and tells them whether the sensor is alive."""
+    """Passes events to every open page, and tells them which sensors are alive.
+
+    The page shows one sniffer and one motion board. If there are more, it stays with the
+    first one of each kind until that one goes silent."""
 
     def __init__(self, source):
         self.source = source    # "live" or "recorded"
         self.lock = threading.Lock()
         self.subscriptions = set()
         self.history = {kind: collections.deque(maxlen=size) for kind, size in HISTORY.items()}
-        self.mode = None
-        self.last_event = None
+        self.shown = {}    # mode -> (board, time of its last event)
+
+    def is_online(self, mode):
+        return time.monotonic() - self.shown[mode][1] < OFFLINE_AFTER_S
 
     def status(self):
-        online = self.last_event is not None and time.monotonic() - self.last_event < OFFLINE_AFTER_S
-        return "status", {"source": self.source, "online": online, "mode": self.mode}
+        return "status", {"source": self.source, "sensors": {mode: self.is_online(mode) for mode in self.shown}}
 
     def add(self, subscription):
         with self.lock:
@@ -189,16 +202,19 @@ class Hub:
             if not subscription.messages.full():    # a stuck page misses events, nobody else does
                 subscription.messages.put_nowait(message)
 
-    def publish(self, event):
+    def publish(self, event, board):
         kind = event["event"]
+        if kind == "heartbeat":
+            mode = event["mode"]
+        else:
+            mode = "motion" if kind in MOTION_EVENTS else "sniffer"
         with self.lock:
-            self.last_event = time.monotonic()
-            if kind == "heartbeat":
-                self.mode = event["mode"]
-            elif kind in MOTION_EVENTS:
-                self.mode = "motion"
-            else:
-                self.mode = "sniffer"
+            if mode in self.shown and self.shown[mode][0] != board and self.is_online(mode):
+                return
+            # A board that got the other firmware leaves its old panel. A recording can hold both kinds.
+            if self.source == "live":
+                self.shown = {m: shown for m, shown in self.shown.items() if m == mode or shown[0] != board}
+            self.shown[mode] = (board, time.monotonic())
             if kind in self.history:
                 self.history[kind].append(event)
             if kind in TO_VIEWER:
@@ -261,28 +277,43 @@ class Server(http.server.ThreadingHTTPServer):
 
 # ------------------------------------------------------------------ sources
 class Bridge:
-    def __init__(self, hub, event_file, recorder):
+    def __init__(self, hub, event_file, recorder, people, known_devices, board_names):
         self.hub = hub
         self.event_file = event_file
         self.recorder = recorder
+        self.people = people
+        self.known_devices = known_devices
+        self.board_names = board_names    # USB serial number -> name
+        self.lock = threading.Lock()      # each board has its own thread
 
-    def handle(self, event):
-        if event["event"] in MOTION_EVENTS:
-            event["home"] = "unknown"    # nothing checks the phones yet, so this is the truth
-        if self.event_file is not None and event["event"] in TO_WAZUH:
-            self.event_file.write(event)
-        if self.recorder is not None and event["event"] in RECORDED:
-            self.recorder.write(event)
-        self.hub.publish(event)
+    def handle(self, event, board):
+        with self.lock:
+            if event["event"] == "device":
+                if not self.known_devices.is_news(event):
+                    return    # a neighbour's device, or one we know
+                event["private_mac"] = devices.is_private(event["mac"])
+            if event["event"] in MOTION_EVENTS:
+                event["home"] = self.people.state
+            event["board"] = board
+            if event["event"] in TO_WAZUH:
+                self.event_file.write(event)
+            if self.recorder is not None and event["event"] in RECORDED:
+                self.recorder.write(event)
+        self.hub.publish(event, board)
 
-    def read_board(self, port):
+    def name_of(self, port):
+        if port.serial_number in self.board_names:
+            return self.board_names[port.serial_number]
+        return port.device
+
+    def read_board(self, port, name):
         """Runs in its own thread. Unplugging the board raises, which ends the thread."""
         board = serial.Serial(baudrate=115200, timeout=1)
         board.port = port
         board.dtr = False    # both low, so opening the port does not reset the board
         board.rts = False
         with board:    # opens the port, and closes it if the board is unplugged
-            log(f"reading the board on {port}")
+            log(f"reading the board on {port}, name: {name}")
             buffer = b""
             while True:
                 buffer += board.read(board.in_waiting or 1)
@@ -290,41 +321,38 @@ class Bridge:
                 for line in lines:
                     event = parse_line(line)
                     if event is not None:
-                        self.handle(event)
+                        self.handle(event, name)
                 if len(buffer) > MAX_LINE_BYTES:
                     log(f"rejected line, too long: {buffer[:120]!r}")
                     buffer = b""
 
     def run_live(self):
-        """Keep a reader running whenever exactly one board is plugged in."""
+        """Keep one reader running for every board that is plugged in."""
+        readers = {}
         waiting = False
         while True:
-            ports = [p.device for p in list_ports.comports() if p.vid == BOARD_USB_VID]
-            if len(ports) > 1:
-                sys.exit(f"Found several boards ({', '.join(ports)}). Leave only one plugged in.")
-            if not ports:
-                if not waiting:
-                    log("no board found, waiting for it")
-                waiting = True
-                time.sleep(1)
-                continue
-            waiting = False
-            reader = threading.Thread(target=self.read_board, args=(ports[0],), daemon=True)
-            reader.start()
-            while reader.is_alive():
-                reader.join(1)    # short waits keep Ctrl+C working
+            ports = [port for port in list_ports.comports() if port.vid == BOARD_USB_VID]
+            for port in ports:
+                if port.device not in readers or not readers[port.device].is_alive():
+                    readers[port.device] = threading.Thread(
+                        target=self.read_board, args=(port.device, self.name_of(port)), daemon=True)
+                    readers[port.device].start()
+            if not ports and not waiting:
+                log("no board found, waiting for it")
+            waiting = not ports
             time.sleep(1)
 
-    def run_replay(self, path):
-        records = [json.loads(line) for line in path.read_text(encoding="ascii").splitlines()]
-        if not records:
-            sys.exit(f"{path} is empty")
-        log(f"playing {path}: {len(records)} events, {records[-1]['t']:.0f} s, repeating")
-        while True:
-            start = time.monotonic()
-            for record in records:
-                time.sleep(max(0, start + record["t"] - time.monotonic()))
-                self.hub.publish(record["data"])
+
+def run_replay(hub, path):
+    records = [json.loads(line) for line in path.read_text(encoding="ascii").splitlines()]
+    if not records:
+        sys.exit(f"{path} is empty")
+    log(f"playing {path}: {len(records)} events, {records[-1]['t']:.0f} s, repeating")
+    while True:
+        start = time.monotonic()
+        for record in records:
+            time.sleep(max(0, start + record["t"] - time.monotonic()))
+            hub.publish(record["data"], "recording")
 
 
 def log_thread_end(args):
@@ -332,6 +360,13 @@ def log_thread_end(args):
         log(f"lost the board: {args.exc_value}")
     else:
         threading.__excepthook__(args)
+
+
+def read_config():
+    if not CONFIG.exists():
+        log("no host/config.json, so devices and presence are off")
+        return {"home_bssids": [], "router": "", "phones": [], "boards": {}}
+    return json.loads(CONFIG.read_text(encoding="utf-8"))
 
 
 def main():
@@ -357,9 +392,14 @@ def main():
     if live:
         log(f"Wazuh events: {args.out}")
         recorder = Recorder(args.record) if args.record is not None else None
-        Bridge(hub, EventFile(args.out, ROTATE_BYTES), recorder).run_live()
+        config = read_config()
+        people = presence.Presence(config["router"], config["phones"])
+        people.start()
+        known_devices = devices.Devices(devices.KNOWN, config["home_bssids"])
+        log(f"unknown devices: {known_devices.describe()}")
+        Bridge(hub, EventFile(args.out, ROTATE_BYTES), recorder, people, known_devices, config["boards"]).run_live()
     else:
-        Bridge(hub, None, None).run_replay(args.replay)
+        run_replay(hub, args.replay)
 
 
 if __name__ == "__main__":

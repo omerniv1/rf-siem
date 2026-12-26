@@ -9,6 +9,7 @@
  *   deauth     one per access point per visit, with a count
  *   disassoc   same as deauth
  *   beacon     a nearby network, at most once every 30 s for each one
+ *   device     a device heard sending data to an access point, at most once a minute for each one
  *   heartbeat  every 60 s
  *
  * Board: esp32:esp32:esp32c3:CDCOnBoot=cdc (without CDCOnBoot, Serial does not go to USB)
@@ -22,16 +23,23 @@ static const char*    SENSOR_ID       = "esp32c3-rf";
 static const uint8_t  MAX_CHANNEL     = 13;
 static const uint32_t DWELL_MS        = 200;     // time on each channel
 static const uint32_t REPORT_EVERY_MS = 30000;   // report the same beacon at most this often
+static const uint32_t DEVICE_EVERY_MS = 60000;   // the same for devices
 static const uint32_t HEARTBEAT_MS    = 60000;
 static const size_t   TX_BUFFER_BYTES = 8192;
 static const size_t   QUEUE_FRAMES    = 128;
 static const int8_t   RSSI_NONE       = -127;    // rssi_max of a visit that heard nothing
+static const uint32_t FNV_OFFSET      = 2166136261u;
+static const uint32_t FNV_PRIME       = 16777619u;
 
 // ------------------------------------------------------------------ 802.11 constants
 static const uint8_t  SUBTYPE_BEACON    = 0x80;
 static const uint8_t  SUBTYPE_DISASSOC  = 0xA0;
 static const uint8_t  SUBTYPE_DEAUTH    = 0xC0;
+static const uint8_t  KIND_DEVICE       = 0x01;  // ours, not 802.11: a data frame from a device
 static const uint8_t  FLAG_PROTECTED    = 0x40;  // second frame-control byte
+static const uint8_t  MASK_DIRECTION    = 0x03;  // second frame-control byte
+static const uint8_t  TO_ACCESS_POINT   = 0x01;
+static const uint8_t  MAC_GROUP_BIT     = 0x01;  // never set in a real sender address
 static const uint16_t MAC_HEADER_LEN    = 24;
 static const uint16_t FCS_LEN           = 4;
 static const uint16_t BEACON_FIXED_LEN  = 12;    // timestamp(8) + beacon interval(2) + capability(2)
@@ -41,7 +49,7 @@ static const uint8_t  ELEMENT_SSID      = 0;
 static const uint8_t  ELEMENT_DS_PARAMS = 3;     // holds the access point's real channel
 static const uint8_t  SSID_MAX_BYTES    = 32;
 
-struct MgmtFrame {
+struct FrameInfo {
   uint8_t  subtype;
   int8_t   rssi;
   uint8_t  channel;    // beacon: channel the access point says it is on; others: channel we heard it on
@@ -50,6 +58,7 @@ struct MgmtFrame {
   uint8_t  addr3[6];   // BSSID
   uint16_t reason;     // deauth / disassoc only; 0 if the frame is encrypted
   bool     privacy;    // beacon only
+  bool     joined;     // device only: the frame was encrypted, so the device has the Wi-Fi key
   uint8_t  ssidLen;
   uint8_t  ssid[SSID_MAX_BYTES];
 };
@@ -63,7 +72,7 @@ struct ChannelCounters {
 
 static QueueHandle_t   frameQueue;
 static uint32_t        lastHeartbeatMs = 0;
-static uint32_t        sweep           = 0;
+static volatile uint32_t sweep         = 0;   // also read by the Wi-Fi driver task
 static uint32_t        droppedLocal    = 0;   // lost in the main loop: bucket table full, or line not sent
 
 // Shared between the Wi-Fi driver task and the main loop. Only touch inside countersMux.
@@ -84,7 +93,7 @@ static inline uint16_t readLe16(const uint8_t* p) {
 
 // ------------------------------------------------------------------ capture (Wi-Fi driver task)
 // Fills in the beacon fields. False if the frame is malformed.
-static bool parseBeacon(const uint8_t* p, uint16_t len, MgmtFrame& f) {
+static bool parseBeacon(const uint8_t* p, uint16_t len, FrameInfo& f) {
   uint16_t pos = MAC_HEADER_LEN + BEACON_FIXED_LEN;
   // The SSID element is always the first element in a beacon.
   if (len < pos + 2 || p[pos] != ELEMENT_SSID) return false;
@@ -106,10 +115,53 @@ static bool parseBeacon(const uint8_t* p, uint16_t len, MgmtFrame& f) {
   return true;
 }
 
+static uint32_t fnv1a(uint32_t h, const uint8_t* data, size_t len) {
+  for (size_t i = 0; i < len; i++) {
+    h ^= data[i];
+    h *= FNV_PRIME;
+  }
+  return h;
+}
+
+// A busy device sends hundreds of frames per visit. This lets about one through, so data
+// traffic cannot fill the queue. A clash between two devices only lets a few more through.
+static bool firstThisVisit(const FrameInfo& f) {
+  static uint32_t recent[64];   // only used by the Wi-Fi driver task
+  const uint32_t s = sweep;
+  const uint8_t traits[2] = {static_cast<uint8_t>(f.joined), f.channel};
+  uint32_t h = fnv1a(FNV_OFFSET, reinterpret_cast<const uint8_t*>(&s), sizeof(s));
+  h = fnv1a(h, traits, sizeof(traits));
+  h = fnv1a(h, f.addr2, 6);
+  h = fnv1a(h, f.addr1, 6);
+  uint32_t& slot = recent[h % 64];
+  if (slot == h) return false;
+  slot = h;
+  return true;
+}
+
+// Reads only the addresses of a data frame. False if it is not from a device to an access point.
+static bool parseDevice(const uint8_t* p, uint16_t len, FrameInfo& f) {
+  if (len < MAC_HEADER_LEN || (p[1] & MASK_DIRECTION) != TO_ACCESS_POINT) return false;
+  memcpy(f.addr1, p + 4, 6);    // access point
+  memcpy(f.addr2, p + 10, 6);   // device
+  // A device with a wrong password still sends a few frames, but it cannot encrypt them.
+  f.joined = (p[1] & FLAG_PROTECTED) != 0;
+  return (f.addr2[0] & MAC_GROUP_BIT) == 0 && firstThisVisit(f);
+}
+
+static void enqueue(const FrameInfo& f) {
+  if (xQueueSend(frameQueue, &f, 0) != pdTRUE) {
+    portENTER_CRITICAL(&countersMux);
+    droppedFrames++;
+    portEXIT_CRITICAL(&countersMux);
+  }
+}
+
 // Count, copy the few header fields we need, enqueue. No Serial and no blocking here.
 static void onFrame(void* buf, wifi_promiscuous_pkt_type_t type) {
   if (type != WIFI_PKT_MGMT && type != WIFI_PKT_DATA) return;
   const wifi_promiscuous_pkt_t* pkt = static_cast<const wifi_promiscuous_pkt_t*>(buf);
+  if (pkt->rx_ctrl.rx_state != 0) return;   // damaged on the way, so its addresses may be wrong
   const uint16_t sigLen  = pkt->rx_ctrl.sig_len;
   const int8_t   rssi    = pkt->rx_ctrl.rssi;
   const uint8_t  channel = pkt->rx_ctrl.channel;
@@ -127,13 +179,18 @@ static void onFrame(void* buf, wifi_promiscuous_pkt_type_t type) {
   }
   portEXIT_CRITICAL(&countersMux);
 
-  if (!isDeauth && subtype != SUBTYPE_BEACON) return;   // data frames always end here
+  const bool isData = type == WIFI_PKT_DATA && sigLen >= MAC_HEADER_LEN + FCS_LEN;
+  if (!isDeauth && subtype != SUBTYPE_BEACON && !isData) return;
 
   const uint16_t len = sigLen - FCS_LEN;
-  MgmtFrame f = {};
-  f.subtype = subtype;
+  FrameInfo f = {};
+  f.subtype = isData ? KIND_DEVICE : subtype;
   f.rssi    = rssi;
   f.channel = channel;
+  if (isData) {
+    if (parseDevice(p, len, f)) enqueue(f);
+    return;
+  }
   memcpy(f.addr1, p + 4, 6);
   memcpy(f.addr2, p + 10, 6);
   memcpy(f.addr3, p + 16, 6);
@@ -143,12 +200,7 @@ static void onFrame(void* buf, wifi_promiscuous_pkt_type_t type) {
   } else if (!parseBeacon(p, len, f)) {
     return;
   }
-
-  if (xQueueSend(frameQueue, &f, 0) != pdTRUE) {
-    portENTER_CRITICAL(&countersMux);
-    droppedFrames++;
-    portEXIT_CRITICAL(&countersMux);
-  }
+  enqueue(f);
 }
 
 // ------------------------------------------------------------------ JSON output
@@ -242,26 +294,18 @@ class JsonLine {
   bool   overflow_ = false;
 };
 
-// ------------------------------------------------------------------ beacon dedupe
+// ------------------------------------------------------------------ report each one only now and then
 struct SeenEntry {
-  uint32_t key;      // 0 = empty slot (beaconKey never returns 0)
+  uint32_t key;      // 0 = empty slot (the key functions never return 0)
   uint32_t lastMs;
+  bool     reported;
 };
-static SeenEntry seen[256];
-
-static const uint32_t FNV_OFFSET = 2166136261u;
-static const uint32_t FNV_PRIME  = 16777619u;
-
-static uint32_t fnv1a(uint32_t h, const uint8_t* data, size_t len) {
-  for (size_t i = 0; i < len; i++) {
-    h ^= data[i];
-    h *= FNV_PRIME;
-  }
-  return h;
-}
+static const size_t SEEN_SLOTS = 256;
+static SeenEntry seenBeacons[SEEN_SLOTS];
+static SeenEntry seenDevices[SEEN_SLOTS];   // separate, so many devices cannot push networks out
 
 // Encryption and channel are part of the key, so a clone that differs in either is reported at once.
-static uint32_t beaconKey(const MgmtFrame& f) {
+static uint32_t beaconKey(const FrameInfo& f) {
   const uint8_t traits[2] = {static_cast<uint8_t>(f.privacy), f.channel};
   uint32_t h = fnv1a(FNV_OFFSET, traits, sizeof(traits));
   h = fnv1a(h, f.addr3, 6);
@@ -269,19 +313,30 @@ static uint32_t beaconKey(const MgmtFrame& f) {
   return h == 0 ? 1 : h;
 }
 
-// True if `key` was not reported within REPORT_EVERY_MS. Reuses the oldest slot when full.
-static bool shouldReport(uint32_t key, uint32_t now) {
+static uint32_t deviceKey(const FrameInfo& f) {
+  const uint8_t joined = f.joined;
+  uint32_t h = fnv1a(FNV_OFFSET, &joined, 1);
+  h = fnv1a(h, f.addr1, 6);
+  h = fnv1a(h, f.addr2, 6);
+  return h == 0 ? 1 : h;
+}
+
+// True if `key` was heard before and not reported within `everyMs`. Hearing it twice matters:
+// a weak frame can arrive with one wrong byte in its address, which looks like a fake access
+// point or an unknown device. Reuses the oldest slot when full.
+static bool shouldReport(SeenEntry (&seen)[SEEN_SLOTS], uint32_t key, uint32_t now, uint32_t everyMs) {
   size_t stalest = 0;
-  for (size_t i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
+  for (size_t i = 0; i < SEEN_SLOTS; i++) {
     if (seen[i].key == key) {
-      if (now - seen[i].lastMs < REPORT_EVERY_MS) return false;
+      if (seen[i].reported && now - seen[i].lastMs < everyMs) return false;
       seen[i].lastMs = now;
+      seen[i].reported = true;
       return true;
     }
     if (now - seen[i].lastMs > now - seen[stalest].lastMs) stalest = i;
   }
-  seen[stalest] = {key, now};
-  return true;
+  seen[stalest] = {key, now, false};
+  return false;
 }
 
 // ------------------------------------------------------------------ deauth / disassoc grouping
@@ -299,7 +354,7 @@ struct DeauthBucket {
 };
 static DeauthBucket deauthBuckets[16];
 
-static void countDeauth(const MgmtFrame& f) {
+static void countDeauth(const FrameInfo& f) {
   DeauthBucket* slot = nullptr;
   for (DeauthBucket& b : deauthBuckets) {
     if (b.used && b.subtype == f.subtype && memcmp(b.bssid, f.addr3, 6) == 0) {
@@ -352,13 +407,24 @@ static bool isHiddenSsid(const uint8_t* ssid, uint8_t len) {
   return true;   // zero-length or all-NUL SSID
 }
 
-static void handleFrame(const MgmtFrame& f) {
-  if (f.subtype != SUBTYPE_BEACON) {
+static void handleFrame(const FrameInfo& f) {
+  if (f.subtype == SUBTYPE_DEAUTH || f.subtype == SUBTYPE_DISASSOC) {
     countDeauth(f);
     return;
   }
-  if (!Serial) return;   // do not mark a network as reported while no program is reading
-  if (!shouldReport(beaconKey(f), millis())) return;
+  if (!Serial) return;   // do not mark anything as reported while no program is reading
+  if (f.subtype == KIND_DEVICE) {
+    if (!shouldReport(seenDevices, deviceKey(f), millis(), DEVICE_EVERY_MS)) return;
+    JsonLine j("device");
+    j.mac("mac", f.addr2);
+    j.mac("bssid", f.addr1);
+    j.boolean("joined", f.joined);
+    j.number("rssi", f.rssi);
+    j.number("ch", f.channel);
+    j.emit();
+    return;
+  }
+  if (!shouldReport(seenBeacons, beaconKey(f), millis(), REPORT_EVERY_MS)) return;
   const bool hidden = isHiddenSsid(f.ssid, f.ssidLen);
   JsonLine j("beacon");
   j.mac("bssid", f.addr3);
@@ -397,7 +463,7 @@ static void visit(uint8_t channel) {
   visitChannel = channel;
   portEXIT_CRITICAL(&countersMux);
 
-  MgmtFrame f;
+  FrameInfo f;
   const uint32_t start = millis();
   while (millis() - start < DWELL_MS) {
     if (xQueueReceive(frameQueue, &f, pdMS_TO_TICKS(10)) == pdTRUE) handleFrame(f);
@@ -430,7 +496,7 @@ void setup() {
   Serial.setTxBufferSize(TX_BUFFER_BYTES);
   Serial.begin(115200);
 
-  frameQueue = xQueueCreate(QUEUE_FRAMES, sizeof(MgmtFrame));
+  frameQueue = xQueueCreate(QUEUE_FRAMES, sizeof(FrameInfo));
   if (frameQueue == nullptr) fatal("frame queue allocation failed");
 
   WiFi.persistent(false);   // leave Wi-Fi settings stored in flash alone
@@ -457,7 +523,7 @@ void setup() {
 }
 
 void loop() {
-  sweep++;
+  sweep = sweep + 1;
   for (uint8_t ch = 1; ch <= MAX_CHANNEL; ch++) {
     visit(ch);
     if (millis() - lastHeartbeatMs >= HEARTBEAT_MS) emitHeartbeat();

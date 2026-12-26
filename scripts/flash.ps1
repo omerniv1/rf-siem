@@ -2,11 +2,13 @@
 # Run: powershell -ExecutionPolicy Bypass -File scripts\flash.ps1 sniffer
 #
 # -CompileOnly   build it, but leave the board alone
+# -Port COM5     which board, if several are plugged in
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet("sniffer", "motion")]
     [string]$Mode,
-    [switch]$CompileOnly
+    [switch]$CompileOnly,
+    [string]$Port = ""
 )
 
 $fqbn   = "esp32:esp32:esp32c3:CDCOnBoot=cdc"
@@ -37,8 +39,9 @@ if ($CompileOnly) {
 $ports = @(Get-PnpDevice -Class Ports -PresentOnly -ErrorAction SilentlyContinue |
     Where-Object { $_.InstanceId -like "USB\VID_303A*" } |
     ForEach-Object { [regex]::Match($_.FriendlyName, "COM\d+").Value })
+if ($Port) { $ports = @($ports | Where-Object { $_ -eq $Port }) }
 if ($ports.Count -ne 1) {
-    Write-Host "FAILED: expected 1 board, found $($ports.Count) $($ports -join ', '). Plug in only the board you want." -ForegroundColor Red
+    Write-Host "FAILED: expected 1 board, found $($ports.Count) $($ports -join ', '). Plug in one board, or add -Port and its name, like -Port COM5." -ForegroundColor Red
     exit 1
 }
 
