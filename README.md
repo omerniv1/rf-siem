@@ -25,6 +25,10 @@ password, gets a lower one.
 
 d) Movement. WiFi signals change when a person moves through the room. The board can measure that with
 no camera and no microphone. If something moves while none of the known phones are home, Wazuh raises an alert.
+How movement sensing works in short ->
+Your router sends WiFi signals that bounce off the walls and furniture before they hit the board. The board needs that second device—it only listens, it never sends out radar. When the board starts, it listens for half a minute while the room is still and saves what the empty room looks like. When a person walks through the room, they change the way those waves bounce. The board sees that the signal no longer matches the quiet room and logs movement. If none of your known phones are home when that happens, Wazuh raises an alert. You can also take this further by placing multiple ESP32 boards around the space to send out WiFi signals instead of relying on just one router. With several sources bouncing waves from different angles, you can triangulate the movement and get much more accurate readings. Since WiFi passes right through walls, this works across rooms too, not just inside one open space. 
+
+Normal WiFi apps only read signal strength, which is too rough to see a person walking. This uses Channel State Information (CSI) from [ESPectre](https://github.com/francescopace/espectre), which reads the signal across many small frequencies instead of just one number.
 
 There is one radio on the board, so it does either a, b and c, or d. The two jobs are two firmwares.
 With two boards you get everything at the same time.
