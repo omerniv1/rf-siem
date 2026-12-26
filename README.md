@@ -1,5 +1,7 @@
 # rf-siem
 
+[![tests](https://github.com/omerniv1/rf-siem/actions/workflows/ci.yml/badge.svg)](https://github.com/omerniv1/rf-siem/actions/workflows/ci.yml)
+
 A small ESP32-C3 board that listens to the WiFi around it and sends what it finds to Wazuh, the same
 kind of SIEM that a security team uses at work. It costs a few dollars and it never transmits an
 attack, it only listens.
@@ -220,6 +222,19 @@ the room still for the first half minute, because the board uses that time to le
 To know if someone is home, give your phones a fixed address in your router app and write the addresses
 under `phones` in `host/config.json`. Without phones the alerts still come, only at a low level.
 
+How well it works depends on the room, so measure it. Close the bridge first, because only one program
+can use the board:
+
+```powershell
+.venv\Scripts\python.exe host\benchmark.py empty
+.venv\Scripts\python.exe host\benchmark.py walk
+.venv\Scripts\python.exe host\benchmark.py pet
+```
+
+The first one runs for 30 minutes with nobody in the room and counts the false alarms. The second one
+beeps 20 times, you walk through the room each time, and it counts how many it noticed. The third one is
+the same as the first, but with your pet inside. Each run adds a line to `docs/RESULTS.md`, also when the result is bad.
+
 With several boards plugged in, choose one with `-Port COM5`. You can also give each board a name under
 `boards` in the same file, by its USB serial number, and the alerts will say which room it was.
 
@@ -259,6 +274,10 @@ hears something twice. This fix compiles but has not run on the board yet.
 ```
 
 They need no board, no network and no Wazuh.
+
+There is a second test for the Wazuh rules. It starts a temporary Wazuh in Docker, sends it 23 made up
+events and checks that each one gives the right alert. GitHub runs both tests on every push, see
+`.github/workflows/ci.yml`.
 
 ## Privacy
 

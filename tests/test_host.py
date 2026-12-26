@@ -7,9 +7,11 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HOST = pathlib.Path(__file__).parent.parent / "host"
 sys.path.insert(0, str(HOST))
+import benchmark
 import bridge
 import devices
 import presence
@@ -213,6 +215,58 @@ class PresenceTest(unittest.TestCase):
     def test_typing_mistake_is_refused(self):
         with self.assertRaises(ValueError):
             presence.Presence("10.0.0.1", ["10.0.0.2 -t"])
+
+
+class PretendBoard:
+    """A serial port that sends two samples per second on its own clock."""
+
+    def __init__(self, state_at):
+        self.now = 0.0
+        self.state_at = state_at    # time -> state, or None for silence
+
+    def readline(self):
+        self.now += 0.5
+        state = self.state_at(self.now)
+        return b"" if state is None else json.dumps({**SAMPLE, "state": state}).encode() + b"\n"
+
+
+class BenchmarkTest(TempFolder):
+    def run_with(self, state_at, measure, amount):
+        port = PretendBoard(state_at)
+        recorder = bridge.Recorder(self.folder / "rec.jsonl")
+        self.addCleanup(recorder.file.close)
+        self.session = benchmark.Session()
+        with mock.patch.object(benchmark.time, "monotonic", lambda: port.now), mock.patch("builtins.print"):
+            return measure(benchmark.Board(port, recorder), self.session, amount)
+
+    def test_counts_false_alarms_after_you_left(self):
+        moving = [(5, 10), (60, 65), (70, 71)]    # the first one is you, leaving the room
+        state_at = lambda t: "motion" if any(a <= t < b for a, b in moving) else "idle"
+        self.assertEqual(self.run_with(state_at, benchmark.measure_quiet, 2), ("2 min", "2 false alarms"))
+        self.assertAlmostEqual(self.session.share("motion"), 6 / 120, places=2)
+
+    def test_missed_walks_are_counted_as_missed(self):
+        # Walks start at about 20 s and then every 30 s. This one notices only the first and the third.
+        state_at = lambda t: "motion" if 23 <= t < 28 or 83 <= t < 88 else "idle"
+        self.assertEqual(self.run_with(state_at, benchmark.measure_walks, 4), ("4 walks", "2 of 4 noticed"))
+
+    def test_movement_between_walks_is_not_a_noticed_walk(self):
+        state_at = lambda t: "motion" if 35 <= t < 45 else "idle"
+        self.assertEqual(self.run_with(state_at, benchmark.measure_walks, 2), ("2 walks", "0 of 2 noticed"))
+
+    def test_stops_when_it_cannot_measure(self):
+        for state_at in (lambda t: "motion", lambda t: None if t > 25 else "idle"):
+            with self.assertRaises(SystemExit):
+                self.run_with(state_at, benchmark.measure_walks, 2)
+
+    def test_table_keeps_old_lines(self):
+        self.run_with(lambda t: "idle", benchmark.measure_quiet, 1)
+        path = self.folder / "RESULTS.md"
+        for test in ("empty", "pet"):
+            benchmark.save_result(path, benchmark.table_line("2026-12-26", test, "1 min", "0 false alarms", self.session))
+        lines = path.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[-2:], ["| 2026-12-26 | empty | 1 min | 0 false alarms | 0% | 0.300 |",
+                                      "| 2026-12-26 | pet | 1 min | 0 false alarms | 0% | 0.300 |"])
 
 
 class SetupHomeTest(TempFolder):
